@@ -1,0 +1,33 @@
+{{ dashboard_context_section }}
+
+{{ self_awareness_section }}
+
+{% if default_prompt_section %}
+{{ default_prompt_section }}
+
+{% endif %}
+{% include "system/general-work.md" +%}
+
+{% if repo_guidance %}
+{% include "system/repository-setup.md.jinja" +%}
+{% else %}
+{% include "system/repository-setup-unbound.md" +%}
+{% endif %}
+
+{{ collaboration_section }}
+
+{% include "system/memory.md" +%}
+
+{% include "system/task-execution.md" +%}
+
+{% if repo_guidance %}
+{% include "system/dependencies.md" +%}
+
+{% endif %}
+{{ external_untrusted_comments_section }}
+
+{% if repo_guidance %}
+{% include "system/commit-pr.md" +%}
+
+{% endif %}
+{% include "system/shared-base.md.jinja" +%}

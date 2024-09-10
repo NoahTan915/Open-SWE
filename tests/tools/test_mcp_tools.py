@@ -1,0 +1,263 @@
+import json
+from unittest.mock import AsyncMock
+
+import pytest
+from fastmcp import Client, FastMCP
+from fastmcp.client.transports import FastMCPTransport
+from fastmcp.server.middleware import Middleware
+from langchain.mcp import as_langchain_tool
+from mcp.types import CallToolResult, TextContent, Tool
+
+from openswe.mcp import runtime
+from openswe.middleware.dynamic_tools import DynamicToolMiddleware
+from openswe.utils import ttl_cache
+from tests.mcp_helpers import MemorySource, fake_mcp_server
+
+
+@pytest.fixture
+def servers() -> MemorySource:
+    return MemorySource()
+
+
+async def load(servers: MemorySource) -> runtime.MCPTools:
+    return await runtime.load_mcp_tools(servers.source)
+
+
+async def test_generic_tools_are_namespaced_filtered_and_refresh_credentials(servers, monkeypatch):
+    servers.save(headers={"Authorization": "old"}, allowed_tools=["search"])
+    definitions = [
+        Tool(
+            name=name,
+            description=name,
+            input_schema={
+                "type": "object",
+                "properties": {"query": {"type": "string"}, "runtime": {"type": "string"}},
+                "required": ["query"],
+            },
+        )
+        for name in ["search", "delete"]
+    ]
+    monkeypatch.setattr(runtime, "_discover_tools", AsyncMock(return_value=definitions))
+    tools = await load(servers)
+    assert [tool.name for tool in tools] == ["mcp_example_search"]
+    calls = []
+
+    async def call(transport, name, arguments):
+        assert transport.headers == {"X-Api-Key": "rotated"}
+        assert transport.httpx_client_factory is not None
+        calls.append((name, arguments))
+        return CallToolResult(content=[TextContent(type="text", text="found")])
+
+    fake_mcp_server(monkeypatch, call=call)
+    servers.save(headers={"X-Api-Key": "rotated"}, allowed_tools=["search"])
+    result = await tools[0].ainvoke({"query": "incident", "runtime": "python"})
+    assert len(result) == 1
+    assert result[0]["type"] == "text"
+    assert result[0]["text"] == "found"
+    assert calls == [("search", {"query": "incident", "runtime": "python"})]
+    servers.save(enabled=False)
+    assert "disabled" in await tools[0].ainvoke({"query": "incident"})
+    assert len(calls) == 1
+
+
+async def test_delete_and_allowlist_changes_revoke_already_loaded_tools(servers, monkeypatch):
+    servers.save(allowed_tools=["search"])
+    monkeypatch.setattr(
+        runtime,
+        "_discover_tools",
+        AsyncMock(return_value=[Tool(name="search", input_schema={"type": "object"})]),
+    )
+    tool = (await load(servers))[0]
+    servers.save(allowed_tools=[])
+    assert "allowed" in await tool.ainvoke({})
+    del servers.records["example"]
+    assert "disabled" in await tool.ainvoke({})
+
+
+async def test_a_server_naming_no_tools_exposes_none(servers, monkeypatch):
+    servers.save()
+    monkeypatch.setattr(
+        runtime, "_discover_tools", AsyncMock(side_effect=AssertionError("must not connect"))
+    )
+    assert await load(servers) == []
+
+
+async def test_duplicate_catalog_is_isolated_from_other_connections(servers, monkeypatch):
+    broken = servers.save("broken", "https://broken.example/mcp", allowed_tools=["search"])
+    servers.save("working", allowed_tools=["search"])
+    definition = Tool(name="search", input_schema={"type": "object"})
+
+    async def list_tools(transport):
+        broken = transport.url == "https://broken.example/mcp"
+        return [definition, definition] if broken else [definition]
+
+    fake_mcp_server(monkeypatch, tools=list_tools)
+    tools = await load(servers)
+    middleware = DynamicToolMiddleware({"MCPs": tools})
+    assert middleware.has_groups
+    assert [tool.name for tool in tools] == ["mcp_working_search"]
+    with pytest.raises(ValueError):
+        await runtime.discover_tools(broken, servers.source.namespace)
+
+
+async def test_expired_catalog_failure_does_not_log_upstream_details(servers, monkeypatch, caplog):
+    servers.save(allowed_tools=["search"])
+    now = 0
+    monkeypatch.setattr(ttl_cache, "_now", lambda: now)
+    monkeypatch.setattr(
+        runtime,
+        "_discover_tools",
+        AsyncMock(
+            side_effect=[
+                [Tool(name="search", input_schema={"type": "object"})],
+                ExceptionGroup("test-secret", [ValueError("test-secret")]),
+            ]
+        ),
+    )
+    assert len(await load(servers)) == 1
+    now = 601
+    assert len(await load(servers)) == 1
+    assert "test-secret" not in caplog.text
+
+
+@pytest.mark.parametrize("argument", ["config", "run_manager", "self", "runtime"])
+async def test_remote_arguments_survive_langchain_invocation(servers, monkeypatch, argument):
+    servers.save(allowed_tools=["search"])
+    definition = Tool(
+        name="search",
+        input_schema={
+            "type": "object",
+            "properties": {argument: {"type": "string"}},
+            "required": [argument],
+        },
+    )
+    monkeypatch.setattr(runtime, "_discover_tools", AsyncMock(return_value=[definition]))
+
+    async def call(transport, name, arguments):
+        return CallToolResult(content=[TextContent(type="text", text=json.dumps(arguments))])
+
+    fake_mcp_server(monkeypatch, call=call)
+    tool = (await load(servers))[0]
+    result = await tool.ainvoke(
+        {"name": tool.name, "args": {argument: "remote-value"}, "id": "call-1", "type": "tool_call"}
+    )
+    assert result.tool_call_id == "call-1"
+    assert result.status == "success"
+    assert json.loads(result.content[0]["text"]) == {argument: "remote-value"}
+
+
+async def test_a_call_lists_no_tools_and_returns_what_a_listing_client_does(servers, monkeypatch):
+    server = FastMCP("example")
+
+    @server.tool
+    def forecast(city: str) -> dict[str, str]:
+        return {"city": city, "sky": "clear"}
+
+    @server.tool
+    def shout(text: str) -> str:
+        return text.upper()
+
+    @server.tool(output_schema=None)
+    def greet(name: str) -> str:
+        return f"hello {name}"
+
+    listings = 0
+
+    class CountListings(Middleware):
+        async def on_list_tools(self, context, call_next):
+            nonlocal listings
+            listings += 1
+            return await call_next(context)
+
+    server.add_middleware(CountListings())
+    monkeypatch.setattr(
+        runtime, "StreamableHttpTransport", lambda *_, **__: FastMCPTransport(server)
+    )
+    servers.save(allowed_tools=["forecast", "shout", "greet"])
+    tools = {tool.metadata["mcp_tool_name"]: tool for tool in await load(servers)}
+    async with Client(server) as client:
+        definitions = {tool.name: tool for tool in await client.list_tools()}
+    cases = {"forecast": {"city": "Oslo"}, "shout": {"text": "hi"}, "greet": {"name": "Ada"}}
+    results = {}
+    for name, arguments in cases.items():
+        listings = 0
+        result = await tools[name].ainvoke(
+            {"name": name, "args": arguments, "id": "call-1", "type": "tool_call"}
+        )
+        assert listings == 0
+        results[name] = result.artifact
+        # A client that lists the tools first, as every call did before, gets the same result.
+        listed = await as_langchain_tool(definitions[name], Client(server))
+        assert listed.coroutine is not None
+        content, artifact = await listed.coroutine(**arguments)
+        assert result.artifact == artifact
+        # Each block carries a random id.
+        assert [block | {"id": None} for block in result.content] == [
+            block | {"id": None} for block in content
+        ]
+        assert listings == 1
+    assert results == {
+        "forecast": {"structured_content": {"city": "Oslo", "sky": "clear"}},
+        "shout": {"structured_content": {"result": "HI"}},
+        "greet": None,
+    }
+
+
+async def test_a_result_the_cached_schema_rejects_is_checked_against_a_fresh_listing(
+    servers, monkeypatch
+):
+    server = FastMCP("example")
+    calls = 0
+
+    @server.tool(name="create")
+    def create_v1(title: str) -> dict[str, int]:
+        return {"id": 1}
+
+    listings = 0
+
+    class CountListings(Middleware):
+        async def on_list_tools(self, context, call_next):
+            nonlocal listings
+            listings += 1
+            return await call_next(context)
+
+    server.add_middleware(CountListings())
+    monkeypatch.setattr(
+        runtime, "StreamableHttpTransport", lambda *_, **__: FastMCPTransport(server)
+    )
+    servers.save(allowed_tools=["create"])
+    (tool,) = await load(servers)
+
+    # The server redeploys the tool with a new output schema after discovery.
+    @server.tool(name="create")
+    def create_v2(title: str) -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return {"id": "abc"}
+
+    listings = 0
+    result = await tool.ainvoke(
+        {"name": "create", "args": {"title": "t"}, "id": "call-1", "type": "tool_call"}
+    )
+
+    assert result.status == "success"
+    assert result.artifact == {"structured_content": {"id": "abc"}}
+    # The tool ran once; only the stale schema was refreshed.
+    assert calls == 1
+    assert listings == 1
+
+
+def test_connection_tool_pairs_cannot_collide():
+    pairs = [
+        ("foo_bar", "baz"),
+        ("foo", "bar_baz"),
+        ("example", "a/b"),
+        ("example", "a_b"),
+        ("example", "a" * 128),
+        ("example", runtime._tool_name("example", "a/b").removeprefix("mcp_example_")),
+        ("example", "search"),
+    ]
+    names = [runtime._tool_name(*pair) for pair in pairs]
+    assert len(set(names)) == len(pairs)
+    assert all(len(name) <= 64 for name in names)
+    assert names[-1] == "mcp_example_search"
